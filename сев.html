@@ -1,0 +1,401 @@
+import base64, hashlib, json, os, re, secrets, sqlite3, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs, quote
+
+PORT = int(os.environ.get("PORT", 8000))
+DB = "seva.db"
+FILES_DIR = "files"
+MAX_FILE_SIZE = 15 * 1024 * 1024  # 15 МБ
+
+DB_LOCK = threading.Lock()
+try:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+except NameError:
+    BASE_DIR = os.getcwd()
+
+
+class ApiError(Exception):
+    pass
+
+
+class AuthError(Exception):
+    pass
+
+
+def query(sql, params=()):
+    with DB_LOCK:
+        c = sqlite3.connect(os.path.join(BASE_DIR, DB))
+        try:
+            cur = c.execute(sql, params)
+            rows = cur.fetchall()
+            c.commit()
+            return rows, cur.lastrowid
+        finally:
+            c.close()
+
+
+def one(sql, params=()):
+    rows, _ = query(sql, params)
+    return rows[0] if rows else None
+
+
+def init_db():
+    with DB_LOCK:
+        c = sqlite3.connect(os.path.join(BASE_DIR, DB))
+        try:
+            c.executescript("""
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT UNIQUE NOT NULL, pwhash TEXT NOT NULL, salt TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tokens(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chats(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, is_private INTEGER NOT NULL DEFAULT 0, key TEXT);
+CREATE TABLE IF NOT EXISTS members(chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+  text TEXT NOT NULL DEFAULT '', file_id INTEGER, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS files(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id INTEGER NOT NULL, name TEXT NOT NULL, mime TEXT NOT NULL, path TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS signals(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  from_user INTEGER NOT NULL, to_user INTEGER NOT NULL,
+  type TEXT NOT NULL, payload TEXT, ts REAL NOT NULL);
+""")
+            # миграция старой базы: добавляем телефон, если его ещё нет
+            try:
+                c.execute("ALTER TABLE users ADD COLUMN phone TEXT")
+            except sqlite3.OperationalError:
+                pass
+            try:
+                c.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone)")
+            except sqlite3.OperationalError:
+                pass
+            c.commit()
+        finally:
+            c.close()
+    os.makedirs(os.path.join(BASE_DIR, FILES_DIR), exist_ok=True)
+
+
+def normalize_phone(s):
+    if not s:
+        return None
+    p = re.sub(r"[^0-9]", "", str(s))
+    if len(p) == 11 and p[0] == "8":
+        p = "7" + p[1:]
+    if not 10 <= len(p) <= 15:
+        return None
+    return p
+
+
+def issue_token(uid):
+    tok = secrets.token_hex(24)
+    query("INSERT INTO tokens(token,user_id) VALUES(?,?)", (tok, uid))
+    return tok
+
+
+def auth_token(tok):
+    if not tok:
+        raise AuthError("Нужно войти")
+    row = one("SELECT u.id,u.username FROM tokens t JOIN users u ON u.id=t.user_id WHERE t.token=?", (tok,))
+    if not row:
+        raise AuthError("Сессия устарела, войди заново")
+    return {"id": row[0], "username": row[1]}
+
+
+def do_register(data):
+    username = (data.get("username") or "").strip()
+    password = data.get("password") or ""
+    phone = normalize_phone(data.get("phone") or "")
+    if not re.fullmatch(r"[A-Za-z0-9_а-яА-ЯёЁ]{2,20}", username):
+        raise ApiError("Имя: 2–20 символов, буквы, цифры и _")
+    if not phone:
+        raise ApiError("Телефон: 10–15 цифр, можно с + (например +79991234567)")
+    if len(password) < 4:
+        raise ApiError("Пароль — минимум 4 символа")
+    salt = secrets.token_hex(8)
+    pwhash = hashlib.sha256((salt + password).encode()).hexdigest()
+    try:
+        _, uid = query("INSERT INTO users(username,phone,pwhash,salt) VALUES(?,?,?,?)",
+                       (username, phone, pwhash, salt))
+    except sqlite3.IntegrityError:
+        raise ApiError("Такое имя или телефон уже заняты")
+    return {"token": issue_token(uid), "user": {"id": uid, "username": username}}
+
+
+def do_login(data):
+    login = (data.get("login") or "").strip()
+    password = data.get("password") or ""
+    phone = normalize_phone(login)
+    if phone:
+        row = one("SELECT id,username,pwhash,salt FROM users WHERE phone=?", (phone,))
+    else:
+        row = one("SELECT id,username,pwhash,salt FROM users WHERE username=?", (login,))
+    if not row or hashlib.sha256((row[3] + password).encode()).hexdigest() != row[2]:
+        raise ApiError("Неверное имя/телефон или пароль")
+    return {"token": issue_token(row[0]), "user": {"id": row[0], "username": row[1]}}
+
+
+def can_access(uid, chat_id):
+    chat = one("SELECT id,is_private FROM chats WHERE id=?", (chat_id,))
+    if not chat:
+        raise ApiError("Чат не найден")
+    if chat[1]:
+        if not one("SELECT 1 FROM members WHERE chat_id=? AND user_id=?", (chat_id, uid)):
+            raise AuthError("Нет доступа к этому чату")
+    return chat
+
+
+def list_chats(uid):
+    rows, _ = query("""SELECT DISTINCT c.id, c.name, c.is_private
+FROM chats c LEFT JOIN members m ON m.chat_id=c.id AND m.user_id=?
+WHERE c.is_private=0 OR m.user_id=? ORDER BY c.id""", (uid, uid))
+    out = []
+    for cid, name, priv in rows:
+        lm = one("""SELECT m.text, m.file_id, u.username FROM messages m
+JOIN users u ON u.id=m.user_id WHERE m.chat_id=? ORDER BY m.id DESC LIMIT 1""", (cid,))
+        disp = name
+        peer = None
+        if priv:
+            o = one("""SELECT u.id,u.username FROM members mm JOIN users u ON u.id=mm.user_id
+WHERE mm.chat_id=? AND mm.user_id<>?""", (cid, uid))
+            if o:
+                disp, peer = o[1], o[0]
+        last = ""
+        if lm:
+            last = (lm[2] + ": " + lm[0]) if lm[0] else (lm[2] + ": файл")
+        out.append({"id": cid, "name": disp, "is_private": bool(priv), "peer": peer, "last": last})
+    return out
+
+
+def create_chat(uid, data):
+    if data.get("with_user_id") is not None:
+        other = int(data["with_user_id"])
+        if other == uid:
+            raise ApiError("Нельзя написать самому себе")
+        if not one("SELECT 1 FROM users WHERE id=?", (other,)):
+            raise ApiError("Пользователь не найден")
+        key = ":".join(str(x) for x in sorted([uid, other]))
+        row = one("SELECT id FROM chats WHERE is_private=1 AND key=?", (key,))
+        if row:
+            return {"id": row[0]}
+        _, cid = query("INSERT INTO chats(name,is_private,key) VALUES('',1,?)", (key,))
+        for u in (uid, other):
+            query("INSERT INTO members(chat_id,user_id) VALUES(?,?)", (cid, u))
+        return {"id": cid}
+    name = (data.get("name") or "").strip()
+    if not name or len(name) > 50:
+        raise ApiError("Название чата: 1–50 символов")
+    _, cid = query("INSERT INTO chats(name,is_private) VALUES(?,0)", (name,))
+    query("INSERT INTO members(chat_id,user_id) VALUES(?,?)", (cid, uid))
+    return {"id": cid}
+
+
+def send_message(uid, data):
+    cid = int(data.get("chat_id") or 0)
+    can_access(uid, cid)
+    text = (data.get("text") or "").strip()
+    file_id = None
+    f = data.get("file")
+    if f:
+        try:
+            blob = base64.b64decode(f.get("data") or "")
+        except Exception:
+            raise ApiError("Не удалось прочитать файл")
+        if not blob:
+            raise ApiError("Файл пустой")
+        if len(blob) > MAX_FILE_SIZE:
+            raise ApiError("Файл больше 15 МБ")
+        fname = re.sub(r"[^\w\.\- а-яА-ЯёЁ]", "_", f.get("name") or "file")
+        query("INSERT INTO files(chat_id,name,mime,path) VALUES(?,?,?,'')",
+              (cid, fname, f.get("mime") or "application/octet-stream"))
+        rows, _ = query("SELECT id FROM files ORDER BY id DESC LIMIT 1")
+        file_id = rows[0][0]
+        path = os.path.join(BASE_DIR, FILES_DIR, "%d_%s" % (file_id, fname))
+        with open(path, "wb") as fh:
+            fh.write(blob)
+        query("UPDATE files SET path=? WHERE id=?", (path, file_id))
+    if not text and file_id is None:
+        raise ApiError("Пустое сообщение")
+    _, mid = query("INSERT INTO messages(chat_id,user_id,text,file_id,ts) VALUES(?,?,?,?,?)",
+                   (cid, uid, text, file_id, time.time()))
+    return {"id": mid}
+
+
+def list_messages(uid, chat_id, after):
+    can_access(uid, chat_id)
+    rows, _ = query("""SELECT m.id,m.user_id,u.username,m.text,m.file_id,m.ts
+FROM messages m JOIN users u ON u.id=m.user_id
+WHERE m.chat_id=? AND m.id>? ORDER BY m.id LIMIT 200""", (chat_id, after))
+    out = []
+    for mid, uid2, uname, text, fid, ts in rows:
+        fileinfo = None
+        if fid:
+            fr = one("SELECT id,name FROM files WHERE id=?", (fid,))
+            if fr:
+                fileinfo = {"id": fr[0], "name": fr[1]}
+        out.append({"id": mid, "user": uid2, "username": uname, "text": text,
+                    "file": fileinfo, "ts": ts})
+    return out
+
+
+def serve_file(uid, fid):
+    row = one("SELECT chat_id,name,mime,path FROM files WHERE id=?", (fid,))
+    if not row:
+        raise ApiError("Файл не найден")
+    can_access(uid, row[0])
+    try:
+        with open(row[3], "rb") as fh:
+            blob = fh.read()
+    except OSError:
+        raise ApiError("Файл не найден на диске")
+    return row[1], row[2], blob
+
+
+def send_signal(uid, data):
+    try:
+        to = int(data.get("to") or 0)
+    except (TypeError, ValueError):
+        raise ApiError("Неверный адресат")
+    if not one("SELECT 1 FROM users WHERE id=?", (to,)) or to == uid:
+        raise ApiError("Абонент не найден")
+    stype = (data.get("type") or "")[:20]
+    if not stype:
+        raise ApiError("Неверный сигнал")
+    payload = json.dumps(data.get("data") or {}, ensure_ascii=False)
+    query("INSERT INTO signals(from_user,to_user,type,payload,ts) VALUES(?,?,?,?,?)",
+          (uid, to, stype, payload, time.time()))
+    query("DELETE FROM signals WHERE ts<?", (time.time() - 120,))
+    return {"ok": True}
+
+
+def list_signals(uid, after):
+    rows, _ = query("""SELECT s.id,s.from_user,u.username,s.type,s.payload,s.ts
+FROM signals s JOIN users u ON u.id=s.from_user
+WHERE s.to_user=? AND s.id>? ORDER BY s.id LIMIT 200""", (uid, after))
+    out = []
+    for sid, fuid, fname, stype, payload, ts in rows:
+        try:
+            data = json.loads(payload or "{}")
+        except Exception:
+            data = {}
+        out.append({"id": sid, "from": fuid, "from_name": fname, "type": stype, "data": data, "ts": ts})
+    return out
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body=None, content_type="application/json; charset=utf-8", raw=None, extra=None):
+        data = raw if raw is not None else json.dumps(body or {}, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in (extra or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        try:
+            self.wfile.write(data)
+        except ConnectionError:
+            pass
+
+    def _token(self):
+        tok = self.headers.get("X-Token")
+        if not tok:
+            tok = parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        return auth_token(tok)
+
+    def _body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(n) if n else b""
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw)
+        except Exception:
+            raise ApiError("Неверный запрос")
+
+    def handle_get(self):
+        u = urlparse(self.path)
+        path, qs = u.path, parse_qs(u.query)
+        if path in ("/", "/index.html"):
+            p = os.path.join(BASE_DIR, "index.html")
+            if not os.path.exists(p):
+                p = os.path.join(os.getcwd(), "index.html")
+            try:
+                with open(p, "rb") as fh:
+                    html = fh.read()
+            except OSError:
+                return self._send(404, {"error": "index.html не найден рядом с server.py"})
+            return self._send(200, raw=html, content_type="text/html; charset=utf-8")
+        me = self._token()
+        if path == "/api/me":
+            return self._send(200, me)
+        if path == "/api/chats":
+            return self._send(200, list_chats(me["id"]))
+        if path == "/api/users":
+            rows, _ = query("SELECT id,username FROM users ORDER BY username")
+            return self._send(200, [{"id": r[0], "username": r[1]} for r in rows])
+        if path == "/api/messages":
+            cid = int(qs.get("chat_id", [0])[0])
+            after = int(qs.get("after", [0])[0])
+            return self._send(200, list_messages(me["id"], cid, after))
+        if path == "/api/signals":
+            after = int(qs.get("after", [0])[0])
+            return self._send(200, list_signals(me["id"], after))
+        if path == "/api/file":
+            fid = int(qs.get("id", [0])[0])
+            name, mime, blob = serve_file(me["id"], fid)
+            cd = "attachment; filename*=UTF-8''" + quote(name)
+            return self._send(200, raw=blob, content_type=mime, extra={"Content-Disposition": cd})
+        return self._send(404, {"error": "Не найдено"})
+
+    def do_GET(self):
+        try:
+            self.handle_get()
+        except AuthError as e:
+            self._send(401, {"error": str(e)})
+        except ApiError as e:
+            self._send(400, {"error": str(e)})
+        except Exception as e:
+            self._send(500, {"error": "Ошибка сервера: " + str(e)})
+
+    def handle_post(self):
+        data = self._body()
+        path = urlparse(self.path).path
+        if path == "/api/register":
+            return self._send(200, do_register(data))
+        if path == "/api/login":
+            return self._send(200, do_login(data))
+        me = self._token()
+        if path == "/api/chats":
+            return self._send(200, create_chat(me["id"], data))
+        if path == "/api/messages":
+            return self._send(200, send_message(me["id"], data))
+        if path == "/api/signal":
+            return self._send(200, send_signal(me["id"], data))
+        return self._send(404, {"error": "Не найдено"})
+
+    def do_POST(self):
+        try:
+            self.handle_post()
+        except AuthError as e:
+            self._send(401, {"error": str(e)})
+        except ApiError as e:
+            self._send(400, {"error": str(e)})
+        except Exception as e:
+            self._send(500, {"error": "Ошибка сервера: " + str(e)})
+
+
+def start():
+    init_db()
+    srv = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
+    print("Сева запущен! Открой в браузере: http://localhost:%d" % PORT)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    start()
